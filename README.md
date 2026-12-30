@@ -1,1 +1,1 @@
-# swarm-railway
+Python script connect all Chinese LLM provider via MCP, use in Codex/Claude/Antigravity
