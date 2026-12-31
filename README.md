@@ -4,9 +4,9 @@ Railway Swarm là MCP server riêng trên Railway. Kết nối theo luồng **Co
 
 ## Yêu cầu
 
-- Tài khoản GitHub có quyền fork repository này.
+- Tài khoản GitHub. Mọi người đều có thể fork repo công khai này.
 - Tài khoản Railway có quyền tạo project và service từ repository GitHub.
-- Một hoặc nhiều API key Adaption mà bạn được phép sử dụng.
+- API key Adaption.
 - Codex CLI nếu muốn kết nối từ terminal.
 
 ## Từ bản fork đến lần kiểm tra đầu tiên
