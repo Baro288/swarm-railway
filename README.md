@@ -1,57 +1,175 @@
-Python script connect all Chinese LLM provider via MCP, use in Codex/Claude/Antigravity
+# Railway Swarm
 
-## railway_swarm.dispatch_workers
+Railway Swarm là MCP server riêng trên Railway. Kết nối theo luồng **Codex hoặc client MCP → Railway Swarm → Adaption**. Máy khách cần `SWARM_TOKEN`, còn API key Adaption chỉ nằm trên Railway. Worker chỉ nhận văn bản và không truy cập repository, filesystem hay công cụ của Codex. Mỗi việc gửi tới Adaption có thể tốn credit.
 
-Gửi nhiều việc song song cho worker. `tasks` nhận chuỗi thuần hoặc object có đúng một trong `tier` / `model`.
+## Yêu cầu
 
-| Mức | Model mặc định | Token đầu ra tối đa | Dùng cho |
-|---|---|---|---|
-| light | `qwen4-35b-a3b` | 512 | tóm tắt |
-| medium | `glm-5.3-flash` | 1024 | viết code |
-| heavy | `deepseek-v4.1-flash-1017` | 2048 | debug |
-| expert | `glm-5.3-flash` | 4096 | kiến trúc |
+- Tài khoản GitHub có quyền fork repository này.
+- Tài khoản Railway có quyền tạo project và service từ repository GitHub.
+- Một hoặc nhiều API key Adaption mà bạn được phép sử dụng.
+- Codex CLI nếu muốn kết nối từ terminal.
 
-Khi dùng model ID rõ ràng, hệ thống chọn tier khớp đầu tiên theo thứ tự bảng, nên với 4096 output tokens thì chọn tier `expert`.
+## Từ bản fork đến lần kiểm tra đầu tiên
+
+1. **Fork repo.** Mở [github.com/Baro288/swarm-railway](https://github.com/Baro288/swarm-railway), bấm **Fork** về tài khoản của bạn.
+2. **Tạo project Railway.** Chọn **New Project → Deploy from GitHub repo**, rồi chọn bản fork. Repo đã có Dockerfile, không cần tự build.
+3. **Thêm Variables trước khi deploy.** Thêm `SWARM_TOKEN` và `ADAPTION_API_KEY_1`. Chỉ tạo `SWARM_TOKEN` một lần bằng lệnh ở mục sau. Lấy Adaption key riêng từ Adaption, không tự tạo key đó. Thêm các key tiếp theo liên tục nếu cần. Không dán token thật vào README, issue hoặc log.
+4. **Deploy.** Railway tự nhận Dockerfile. App đọc biến `PORT` Railway cấp, không hardcode port. Giữ một replica để bộ giới hạn request trong tiến trình hoạt động nhất quán. Trong **Settings → Networking**, chọn **Generate Domain** để tạo domain `*.up.railway.app`.
+5. Dùng MCP URL `https://<RAILWAY-DOMAIN>/mcp`.
+
+Kiểm tra health bằng `https://<RAILWAY-DOMAIN>/health`. Endpoint trả JSON `{"ok":true}` và không yêu cầu bearer token. Health chỉ xác nhận server phản hồi, không kiểm tra kết nối MCP hay quyền gọi model.
+
+Tham khảo [Railway Quick Start](https://docs.railway.com/quick-start) và [Railway Variables](https://docs.railway.com/variables). `RAILWAY-DOMAIN` là hostname do Railway cấp, không thêm `/mcp` vào biến URL domain.
+
+## Biến môi trường
+
+Tạo token bearer ngẫu nhiên trên máy của bạn. Trên Windows dùng `py`, còn trên macOS/Linux dùng `python3`:
+
+```powershell
+py -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+```sh
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
+```
+
+Chép giá trị vừa sinh vào Railway Variables dưới tên `SWARM_TOKEN`. Không dùng lại Adaption key làm token. Server yêu cầu token dài 32–128 ký tự, chỉ gồm chữ ASCII, số, `_` hoặc `-`.
+
+Đặt các key Adaption liên tiếp từ `ADAPTION_API_KEY_1`. Nếu dùng key thứ tư thì phải có đủ `_1`, `_2`, `_3`, `_4`. Chỉ thêm key bạn được phép sử dụng.
+
+| Biến | Bắt buộc | Giá trị mặc định / ý nghĩa |
+|---|---:|---|
+| `SWARM_TOKEN` | Có | Token bearer riêng để bảo vệ `/mcp`. |
+| `ADAPTION_API_KEY_1` | Có | Key Adaption thứ nhất. |
+| `ADAPTION_API_KEY_2` | Không | Key thứ hai nếu dùng. |
+| `ADAPTION_API_KEY_3` | Không | Key thứ ba nếu dùng. |
+| `ADAPTION_API_KEY_4` | Không | Key thứ tư nếu dùng. |
+| `SWARM_MODEL` | Không | `glm-5.3-flash`, model mặc định và model medium mặc định. |
+| `SWARM_MODEL_LIGHT` | Không | `qwen4-35b-a3b`. |
+| `SWARM_MODEL_MEDIUM` | Không | Mặc định lấy từ `SWARM_MODEL`. |
+| `SWARM_MODEL_HEAVY` | Không | `deepseek-v4.1-flash-1017`. |
+| `SWARM_MODEL_EXPERT` | Không | `glm-5.3-flash`. |
+| `SWARM_SHARED_LIMIT` | Không | `1` mặc định: các key dùng chung bộ giới hạn trong một tiến trình. Đặt `0` nếu các key thật sự có hạn mức độc lập. |
+| `SWARM_JOBS` | Không | `4` mặc định. Nhận giá trị `1` đến `8` cho số việc đồng thời trên mỗi key. |
+
+Chọn model mà mọi key đang cấu hình đều có quyền gọi. Khi key thuộc cùng một tổ chức Adaption, số dư credit là số dư tổ chức chung. Không cộng số dư của từng key. `SWARM_SHARED_LIMIT=1` phù hợp với trường hợp đó. Nếu đặt `0`, hãy xác nhận trước rằng các key có hạn mức độc lập.
+
+## Kết nối Codex CLI
+
+### Cài đặt và khởi chạy Codex
+
+Cài Codex CLI theo [hướng dẫn cài đặt](https://learn.chatgpt.com/docs/codex/cli). Bắt đầu kết nối sau khi Railway đã chạy. Máy khách chỉ cần `SWARM_TOKEN`, không cần API key Adaption. Các lệnh dưới đây chạy trong cùng terminal sẽ chạy Codex.
+
+### Đặt `SWARM_TOKEN` trên máy chạy Codex
+
+Dùng đúng `SWARM_TOKEN` đã nhập trên Railway. Token này được đặt cục bộ trên máy dùng Codex, không phải Adaption key. Không dán token vào config TOML.
+
+PowerShell 7:
+
+```powershell
+$env:SWARM_TOKEN = Read-Host 'SWARM_TOKEN' -MaskInput
+```
+
+macOS/Linux (shell hiện tại):
+
+```sh
+read -rs SWARM_TOKEN
+export SWARM_TOKEN
+```
+
+Sau đó thêm mục sau vào `config.toml` của Codex. Mặc định, Codex CLI đọc `~/.codex/config.toml`. Trên Windows thường là `%USERPROFILE%\.codex\config.toml`. Nếu dùng `CODEX_HOME`, đặt file trong thư mục đó.
+
+```toml
+[mcp_servers.railway_swarm]
+url = "https://<RAILWAY-DOMAIN>/mcp"
+bearer_token_env_var = "SWARM_TOKEN"
+startup_timeout_sec = 60
+tool_timeout_sec = 240
+```
+
+Thay `<RAILWAY-DOMAIN>` bằng domain Railway của bạn rồi lưu `config.toml`. Trong cùng terminal, chạy `codex mcp list` để kiểm tra server. Sau đó chạy `codex`, đăng nhập nếu được hỏi, gõ `/mcp` để xác nhận `railway_swarm` đã kết nối, rồi gọi `swarm_status` để kiểm tra cấu hình. `swarm_status` chỉ đọc cấu hình và không gọi model. Đọc [hướng dẫn MCP trong Codex](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) để biết thêm về cấu hình MCP từ xa.
+
+### Dùng railway-swarm trong ChatGPT
+
+Trong ChatGPT, thêm MCP server từ xa tại nơi cấu hình Apps/Connectors/MCP của sản phẩm hoặc workspace, nếu tính năng này được bật. Dùng URL `https://<RAILWAY-DOMAIN>/mcp`. Client phải hỗ trợ xác thực bằng bearer token hoặc header `Authorization`. Một số giao diện chỉ hỗ trợ OAuth hoặc không cho cấu hình xác thực tùy chỉnh. Nếu không có bearer token, dùng Codex CLI. Không tắt xác thực trên server. Đặt token vào trường secret dành riêng cho header/token và không dán secret vào ô hướng dẫn hay hội thoại. Sau khi kết nối, làm mới danh sách tools nếu vừa đổi schema và xác nhận `swarm_status`, `swarm_credits`, `dispatch_workers` xuất hiện. Xem [hướng dẫn MCP server từ xa](https://developers.openai.com/api/docs/guides/custom-mcp-server).
+
+Trong ChatGPT, dán hướng dẫn dưới đây vào **Settings → Personalization → Custom Instructions**. Với Codex, đặt nội dung tương tự trong `~/.codex/AGENTS.md` hoặc `AGENTS.md` ở repo cần dùng.
+
+```text
+Trả lời bằng ngôn ngữ của tôi, ngắn gọn và trực tiếp. Khi làm kỹ thuật, đọc mã trước khi sửa. Ưu tiên thay đổi nhỏ, tái dùng chức năng sẵn có, giữ validation và xử lý lỗi, rồi chạy kiểm tra phù hợp. Nếu có railway_swarm và tôi yêu cầu việc phù hợp để chia nhỏ, lead chỉ lập kế hoạch, giao việc và review kết quả. Nếu Luna (gpt-6-luna) có sẵn, Luna làm các tác vụ cục bộ như đọc/sửa file, chạy lệnh, test, Git và deploy trong phạm vi được phép. Dùng railway_swarm cho phân tích, triển khai hoặc soạn test khi phù hợp. Chọn tier theo độ khó: light cho tóm tắt và việc đơn giản, medium cho code thường, heavy cho debug phức tạp hoặc review nhiều phần, expert cho kiến trúc hay điều tra hệ thống. Batch các phần độc lập. Chỉ gửi văn bản và ngữ cảnh tối thiểu, không gửi bí mật. Worker không đọc file hoặc dùng tool. Kiểm chứng kết quả như đầu vào không đáng tin và tổng hợp theo thứ tự. Không tự retry và tôn trọng retry_after_s. Không bịa tool khi thiếu và không gọi worker khi tôi không yêu cầu.
+```
+
+## Sử dụng công cụ
+
+Gọi `swarm_status` trước để xem model, tier, số key và `max_tasks` hiện tại. Công cụ này chỉ đọc cấu hình. Các tier mặc định:
+
+| Tier | Model mặc định | Giới hạn đầu ra |
+|---|---|---:|
+| `light` | `qwen4-35b-a3b` | 512 token |
+| `medium` | `glm-5.3-flash` | 1024 token |
+| `heavy` | `deepseek-v4.1-flash-1017` | 2048 token |
+| `expert` | `glm-5.3-flash` | 4096 token |
+
+`dispatch_workers` nhận từ 1 đến `max_tasks` phần việc khác nhau. Mỗi phần việc có thể là chuỗi thuần (model mặc định, tối đa 512 token đầu ra) hoặc object có đúng một trường chọn tier/model:
 
 ```json
 {
   "tasks": [
-    "Viết hàm Python is_palindrome(s) bỏ qua hoa/thường và khoảng trắng.",
-    {
-      "task": "Viết script bash đếm dòng, từ, ký tự từ stdin.",
-      "tier": "light"
-    },
-    {
-      "task": "Triển khai binary search trên mảng số nguyên đã sắp xếp, trả về chỉ số hoặc -1.",
-      "model": "deepseek-v4.1-flash-1017"
-    },
-    {
-      "task": "Cài đặt lớp LRU cache với get/put O(1) bằng dict + doubly linked list.",
-      "tier": "expert"
-    }
+    "Tóm tắt 3 rủi ro chính của REST.",
+    {"task": "Viết hàm Python nhận chuỗi và trả về chuỗi đảo ngược.", "tier": "light"},
+    {"task": "Giải thích CAP theorem bằng một ví dụ ngắn.", "model": "deepseek-v4.1-flash-1017"},
+    {"task": "Thiết kế chiến lược retry có giới hạn cho webhook, bao gồm backoff và xử lý HTTP 429.", "tier": "expert"}
   ]
 }
 ```
 
-Các mô hình cho từng cấp được định nghĩa trong `swarm_status.tiers` và đặt qua biến môi trường `SWARM_MODEL_LIGHT`, `SWARM_MODEL_MEDIUM`, `SWARM_MODEL_HEAVY`, `SWARM_MODEL_EXPERT`. Chuỗi kế thừa `SWARM_MODEL` cũ vẫn hoạt động nhưng bị giới hạn 512 token, còn `SWARM_MODEL_MEDIUM` sẽ kế thừa `SWARM_MODEL` nếu không được ghi đè rõ ràng.
+`tier` và `model` không được xuất hiện cùng nhau. Model chỉ hợp lệ nếu có trong `swarm_status.tiers`. Nếu cùng model xuất hiện ở nhiều tier, ID model chọn tier trùng đầu tiên theo thứ tự `light`, `medium`, `heavy`, `expert`. Ví dụ `glm-5.3-flash` khớp `medium` trước `expert`. Mỗi task tối đa **2600 byte UTF-8**. Chia việc chỉ khi có thể xử lý độc lập. Kết quả trả theo thứ tự đầu vào.
 
-Mỗi task tối đa **2600 UTF-8 bytes** (đếm theo bytes, không phải số ký tự). Nếu `tier` và `model` cùng xuất hiện, hoặc `model` thiếu trong `swarm_status.tiers` → toàn bộ batch bị loại **trước khi tính phí**.
+Bạn có thể yêu cầu bằng ngôn ngữ tự nhiên: “Dùng `dispatch_workers` chạy song song 4 việc độc lập: tóm tắt rủi ro REST, viết hàm đảo chuỗi, giải thích CAP theorem, và thiết kế retry webhook.”
 
-Kết quả trả về theo đúng thứ tự yêu cầu, gồm các trường `model`, `key_index` (khi dùng nhiều key), `elapsed_ms` và `tokens_in`/`tokens_out` nếu có.
-Mỗi lần gọi đều tốn credit, không tự động thử lại, và tuyệt đối không gửi thông tin bí mật.
+Mỗi kết quả có thể chứa `answer`, `error`, `truncated`, `model`, `elapsed_ms`, `tokens_in`, `tokens_out` và `key_index` (khi có nhiều key). Xem `error` và `truncated` trước khi dùng câu trả lời.
 
-## Kiểm tra credit Adaption
+Mỗi lần gọi model có thể trừ credit. Không gửi thông tin bí mật hoặc dữ liệu không được phép chuyển tới Adaption. Worker không có file hay tool để tự xác minh câu trả lời. Coi kết quả là đầu vào cần kiểm tra. Khi có `error`, không retry tự động. Với HTTP 429, xem `retry_after_s` trước khi tự quyết định gửi lại.
 
-Trong Codex, gọi `railway_swarm.swarm_credits` không kèm tham số. Trên máy đã cài lệnh, chạy từ bất kỳ thư mục nào trong terminal.
+`swarm_credits` gọi Adaption ở chế độ estimate để đọc số credit khả dụng theo từng key. Công cụ không gửi việc cho worker và không trừ credit. Các key cùng tổ chức hiển thị cùng một số dư, vì vậy không cộng các dòng.
+
+## Lệnh `swarm-credits`
+
+Repo cũng có script `swarm-credits` để kiểm tra credit từ terminal. Script cần Python 3.11 trở lên và đọc cấu hình Codex `mcp_servers.railway_swarm`. Script hỗ trợ `bearer_token_env_var = "SWARM_TOKEN"`.
+
+Trên Linux/macOS, từ thư mục repo:
+
+```sh
+mkdir -p ~/.local/bin
+install -m 755 swarm-credits ~/.local/bin/swarm-credits
+```
+
+Đảm bảo `~/.local/bin` có trong `PATH`, rồi chạy:
 
 ```sh
 swarm-credits
 ```
 
-Mỗi dòng `Key N` tương ứng với `ADAPTION_API_KEY_N` trên Railway. Server gửi một yêu cầu độc lập cho mỗi key và đọc `available_credits` trong [chế độ ước tính của Adaption](https://docs.adaptionlabs.ai/api/resources/datasets/methods/invent). Yêu cầu luôn đặt `estimate: true`, không tạo dataset, không gọi worker và không trừ credit. Adaption trả số dư của tổ chức gắn với key. Lệnh giữ nguyên thứ tự các key và không cộng các số dư.
+Hoặc chạy trực tiếp không cài đặt:
 
-Nếu một key lỗi, các dòng còn lại vẫn hiện. Lệnh thoát với mã 1 nếu có lỗi. Kiểm tra quyền của key nếu gặp HTTP 401 hoặc 403. Chờ trước khi chạy lại nếu gặp HTTP 429. Lệnh không tự thử lại.
+```sh
+python3 ./swarm-credits
+```
 
-### Cài lệnh trên máy khác
+Trên Windows, dùng Python launcher từ thư mục repo: `py .\swarm-credits`.
 
-Dùng Python 3.11 trở lên. Từ thư mục repo, chạy `install -Dm755 swarm-credits ~/.local/bin/swarm-credits` và đảm bảo `~/.local/bin` thuộc PATH. Lệnh đọc cấu hình `mcp_servers.railway_swarm` trong `$CODEX_HOME/config.toml` (mặc định là `~/.codex/config.toml`). Lệnh hỗ trợ cấu hình ví Linux `secret-tool` của Swarm hoặc `bearer_token_env_var = "SWARM_TOKEN"`. Chỉ server Railway cần các key Adaption.
+Lệnh giữ thứ tự key, báo lỗi riêng nếu một key thất bại và không tự retry. HTTP 401/403 thường cần kiểm tra quyền key. Sau 429, chờ trước lần gọi tiếp theo.
+
+## Khắc phục sự cố
+
+| Dấu hiệu | Kiểm tra / cách xử lý |
+|---|---|
+| `401 Unauthorized` | So khớp token cục bộ `SWARM_TOKEN` với biến Railway rồi khởi động lại Codex. |
+| `404 Not Found` | MCP URL phải kết thúc bằng `/mcp`. Health URL bằng `/health`. |
+| `403 Browser access denied` | Server từ chối request có header `Origin` theo thiết kế. Dùng client MCP không gửi `Origin`. Không tắt xác thực hoặc kiểm tra này. |
+| Health check lỗi hoặc server không khởi động | Xem Railway deployment logs. Kiểm tra `SWARM_TOKEN` hợp lệ và `ADAPTION_API_KEY_1` đã được đặt. Health endpoint không yêu cầu bearer token nhưng không xác nhận quyền model. |
+| Không thấy tool sau khi đổi schema | Refresh tools trong client rồi mở phiên mới. |
+| Model hoặc key bị từ chối | Kiểm tra mọi key đang cấu hình có quyền gọi model trong `swarm_status.tiers`. Tên key phải liên tục từ `_1`. |
+| HTTP 429 | Chờ theo `retry_after_s`. Server không tự retry. |
+| `truncated: true` | Chia task nhỏ hơn hoặc yêu cầu câu trả lời ngắn hơn. |
+
