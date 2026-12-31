@@ -207,6 +207,35 @@ class AdaptionBudget:
             time.sleep(max(0, ready - now))
 
 
+def adaption_credit(key_name):
+    """Read the organization's balance using Adaption's no-charge estimate.
+
+    https://docs.adaptionlabs.ai/api/resources/datasets/methods/invent
+    The explicit domain skips prompt inference. Never submit an actual job.
+    """
+    conn = http.client.HTTPSConnection("api.prod.adaptionlabs.ai", timeout=12)
+    try:
+        conn.request("POST", "/api/v1/datasets/invent",
+                     json.dumps({"estimate": True, "domains": ["medical"], "rows": 1}),
+                     {"Content-Type": "application/json",
+                      "Authorization": "Bearer " + os.environ[key_name].strip()})
+        response = conn.getresponse()
+        if response.status != 200:
+            return {"error": f"HTTP {response.status}"}
+        data = json.loads(response.read(65536))
+        balance = data.get("available_credits")
+        if (data.get("estimate") is True and data.get("id") is None
+                and type(balance) in (int, float) and math.isfinite(balance)):
+            return {"available_credits": balance}
+    except (OSError, http.client.HTTPException):
+        return {"error": "connection_error"}
+    except (ValueError, AttributeError, OverflowError, RecursionError):
+        pass
+    finally:
+        conn.close()
+    return {"error": "invalid_estimate"}
+
+
 def request_worker(task, model, opt, key_name, budget):
     """Mỗi việc gọi một lần, không chuyển hướng hoặc tự đổi nhà cung cấp."""
     messages = []

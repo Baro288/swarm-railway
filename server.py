@@ -49,12 +49,29 @@ def build_app(stack):
     mcp = FastMCP("railway_swarm", host="0.0.0.0", stateless_http=True,
                   json_response=True, max_request_body_size=524288, log_level="WARNING")
     busy = asyncio.Lock()
+    checking_credits = asyncio.Lock()
 
     @mcp.tool()
     async def swarm_status() -> dict[str, object]:
         """Show configuration without calling a model or verifying Adaption credit."""
         return dict(model=opt.models[0], keys=opt.keys, max_tasks=opt.max_tasks,
                     shared_limit=opt.shared_limit, busy=busy.locked())
+
+    @mcp.tool()
+    async def swarm_credits() -> dict[str, object]:
+        """Read available Adaption credits per key index via free estimates, without model calls.
+
+        Keys in the same organization share a balance. Do not sum the rows.
+        """
+        if checking_credits.locked():
+            return {"error": "busy"}
+        async with checking_credits:
+            rows = await asyncio.gather(*(
+                asyncio.to_thread(swarm.adaption_credit, name) for name in opt.key_names
+            ))
+            return {"scope": "organization", "results": [
+                {"key_index": i, **row} for i, row in enumerate(rows, 1)
+            ]}
 
     @mcp.tool(description=(
         f"Only on user request, send 1–{opt.max_tasks} distinct independent text tasks "

@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Xem số credit Adaption còn lại cho từng key trên Railway Swarm."""
+import argparse
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import tomllib
+
+
+def credentials():
+    home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
+    with (home / "config.toml").open("rb") as config:
+        cfg = tomllib.load(config)["mcp_servers"]["railway_swarm"]
+    match = re.fullmatch(r"https://([a-z0-9-]+\.up\.railway\.app)/mcp", cfg["url"])
+    if not match or not cfg.get("enabled", True):
+        raise SystemExit("Kiểm tra URL và trạng thái MCP railway_swarm trong Codex.")
+    host = match[1]
+    if cfg.get("bearer_token_env_var") == "SWARM_TOKEN":
+        token = os.getenv("SWARM_TOKEN", "")
+    elif "codex-railway-swarm" in cfg.get("http_headers_helper", ""):
+        # Look up the token for this exact host. Never run a shell from config.
+        result = subprocess.run(
+            ["/usr/bin/secret-tool", "lookup", "application", "codex-railway-swarm", "server", host],
+            capture_output=True, text=True, timeout=30, check=True)
+        token = result.stdout.strip()
+    else:
+        raise SystemExit("Chưa cấu hình xác thực Railway Swarm bằng ví hoặc SWARM_TOKEN.")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token):
+        raise SystemExit("Kiểm tra token Railway Swarm trong ví hoặc biến SWARM_TOKEN.")
+    return host, token
+
+
+def credits(host, token):
+    conn = http.client.HTTPSConnection(host, timeout=35)
+    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json",
+               "Accept": "application/json, text/event-stream"}
+
+    def send(method, params, request_id=None):
+        msg = {"jsonrpc": "2.0", "method": method, "params": params}
+        if request_id is not None:
+            msg["id"] = request_id
+        conn.request("POST", "/mcp", json.dumps(msg), headers)
+        response = conn.getresponse()
+        if not 200 <= response.status < 300:
+            raise SystemExit(f"Railway Swarm trả HTTP {response.status}.")
+        raw = response.read(65536)
+        if request_id is None:
+            return
+        reply = json.loads(raw)
+        if reply.get("id") != request_id or "error" in reply or reply["result"].get("isError"):
+            raise SystemExit("Không gọi được swarm_credits. Kiểm tra phiên bản server Railway.")
+        return reply["result"]
+
+    try:
+        init = send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                   "clientInfo": {"name": "swarm-credits", "version": "1.0"}}, 1)
+        headers["MCP-Protocol-Version"] = init["protocolVersion"]
+        send("notifications/initialized", {})
+        reply = send("tools/call", {"name": "swarm_credits", "arguments": {}}, 2)
+        return reply["structuredContent"]
+    finally:
+        conn.close()
+
+
+def display(report):
+    if report.get("error") == "busy":
+        raise SystemExit("Railway đang kiểm tra credit. Hãy thử lại sau.")
+    rows = report["results"]
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 4:
+        raise ValueError
+    print("Adaption · Credit còn lại")
+    failed = False
+    for index, row in enumerate(rows, 1):
+        if row["key_index"] != index:
+            raise ValueError
+        balance = row.get("available_credits")
+        if type(balance) in (int, float) and math.isfinite(balance):
+            print(f"  Key {index}    {balance}")
+        else:
+            error = row.get("error", "")
+            if error == "connection_error":
+                error = "Lỗi kết nối Adaption"
+            elif not re.fullmatch(r"HTTP [0-9]{3}", error):
+                error = "Không đọc được số dư"
+            print(f"  Key {index}    {error}")
+            failed = True
+    return int(failed)
+
+
+def main():
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    try:
+        host, token = credentials()
+    except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
+        raise SystemExit("Kiểm tra cấu hình railway_swarm trong Codex và mở khóa ví hệ thống.")
+    try:
+        return display(credits(host, token))
+    except (OSError, http.client.HTTPException):
+        raise SystemExit("Không kết nối được Railway Swarm hoặc đã hết thời gian chờ.")
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        raise SystemExit("Railway Swarm trả dữ liệu credit không hợp lệ.")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
