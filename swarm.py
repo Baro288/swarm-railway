@@ -52,6 +52,7 @@ import argparse
 import asyncio
 from collections import deque
 from contextlib import ExitStack
+from copy import copy
 from email.utils import parsedate_to_datetime
 import getpass
 from itertools import cycle
@@ -302,6 +303,35 @@ def request_worker(task, model, opt, key_name, budget):
         conn.close()
 
 
+def resolve_task(t, opt, i):
+    text = t if isinstance(t, str) else t.get('task') if isinstance(t, dict) else None
+    if not isinstance(text, str) or not text.strip() or len(text.encode('utf-8')) > LIMIT:
+        raise ValueError(f"Mỗi việc cần nội dung và dài tối đa {LIMIT} byte UTF-8.")
+    if isinstance(t, str):
+        return text.strip(), opt.models[i % len(opt.models)], opt.tokens
+    keys = set(t)
+    if keys == {"task", "tier"} and t["tier"] in opt.tiers:
+        tier = t["tier"]
+        model = opt.tiers[tier]
+    elif keys == {"task", "model"} and t["model"] in opt.tiers.values():
+        model = t["model"]
+        tier = next(k for k, v in opt.tiers.items() if v == model)
+    else:
+        raise ValueError("Tier hoặc model không hợp lệ.")
+    limits = {'light': 512, 'medium': 1024, 'heavy': 2048, 'expert': 4096}
+    return text.strip(), model, limits[tier]
+
+
+def timed_worker(task, model, opt, key_name, budget, tokens):
+    start = time.monotonic()
+    opts = copy(opt)
+    opts.tokens = tokens
+    result = request_worker(task, model, opts, key_name, budget)
+    if hasattr(opt, "tiers"):
+        result["elapsed_ms"] = int((time.monotonic() - start) * 1000)
+    return result
+
+
 def make_dispatcher(opt, stack):
     # Mỗi khóa có hàng đợi riêng. Một việc chậm không chiếm chỗ của khóa khác.
     pools = [stack.enter_context(ThreadPoolExecutor(max_workers=opt.jobs)) for _ in range(opt.keys)]
@@ -316,28 +346,26 @@ def make_dispatcher(opt, stack):
     def dispatch(tasks):
         if not 1 <= len(tasks) <= opt.max_tasks:
             raise ValueError(f"Mỗi lượt nhận từ 1 đến {opt.max_tasks} việc.")
-        if any(not t.strip() or len(t.encode()) > LIMIT for t in tasks):
-            raise ValueError(f"Mỗi việc cần nội dung và dài tối đa {LIMIT} byte UTF-8.")
-        tasks = [t.strip() for t in tasks]
-        models = [opt.models[i % len(opt.models)] for i in range(len(tasks))]
-        if len(set(zip(models, tasks))) != len(tasks):
+        rows = [resolve_task(t, opt, i) for i, t in enumerate(tasks)]
+        if len({(model, text) for text, model, _ in rows}) != len(rows):
             raise ValueError("Chỉ gửi mỗi việc một lần cho cùng một model.")
         pending = []
         with lock:
-            for task, model in zip(tasks, models):
+            for task, model, toks in rows:
                 i = next(slots)
-                future = pools[i].submit(request_worker, task, model, opt, names[i], budgets[i])
+                future = pools[i].submit(timed_worker, task, model, opt, names[i], budgets[i], toks)
                 pending.append((i, model, future))
         results = []
         for i, model, future in pending:
             result = future.result()
             if opt.keys > 1:
                 result["key_index"] = i + 1
-            if len(opt.models) > 1:
+            if len(opt.models) > 1 or hasattr(opt, "tiers"):
                 result["model"] = model
             results.append(result)
-        if len(opt.models) == 1:
-            return {"model": models[0], "results": results}
+        models = {model for _, model, _ in pending}
+        if len(opt.models) == 1 and len(models) == 1:
+            return {"model": models.pop(), "results": results}
         return {"results": results}
 
     return dispatch

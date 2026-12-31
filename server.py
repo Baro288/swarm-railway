@@ -6,13 +6,22 @@ import os
 import re
 from contextlib import ExitStack
 from types import SimpleNamespace
+from typing import Literal
 
 import uvicorn
 from mcp.server.fastmcp import FastMCP
+from pydantic import BaseModel, ConfigDict
 from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import JSONResponse
 import swarm
+
+
+class Task(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    task: str
+    tier: Literal["light", "medium", "heavy", "expert"] | None = None
+    model: str | None = None
 
 
 def configure():
@@ -38,6 +47,16 @@ def configure():
     opt = SimpleNamespace(keys=keys, key_names=names, jobs=int(jobs), tokens=512,
                           shared_limit=shared == "1", max_tasks=limit, models=[model],
                           adaption=[model], ponytail=True, caveman=True)
+    tiers = {
+        "light": os.getenv("SWARM_MODEL_LIGHT", "qwen4-35b-a3b").strip(),
+        "medium": os.getenv("SWARM_MODEL_MEDIUM", model).strip(),
+        "heavy": os.getenv("SWARM_MODEL_HEAVY", "deepseek-v4.1-flash-1017").strip(),
+        "expert": os.getenv("SWARM_MODEL_EXPERT", "glm-5.3-flash").strip(),
+    }
+    for tier, model in tiers.items():
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", model):
+            raise ValueError(f"invalid SWARM_MODEL_{tier.upper()}")
+    opt.tiers = tiers
     opt.prompt = swarm.rules(opt)
     return opt, ("Bearer " + secret).encode("ascii")
 
@@ -55,7 +74,7 @@ def build_app(stack):
     async def swarm_status() -> dict[str, object]:
         """Show configuration without calling a model or verifying Adaption credit."""
         return dict(model=opt.models[0], keys=opt.keys, max_tasks=opt.max_tasks,
-                    shared_limit=opt.shared_limit, busy=busy.locked())
+                    shared_limit=opt.shared_limit, busy=busy.locked(), tiers=opt.tiers)
 
     @mcp.tool()
     async def swarm_credits() -> dict[str, object]:
@@ -76,13 +95,16 @@ def build_app(stack):
     @mcp.tool(description=(
         f"Only on user request, send 1–{opt.max_tasks} distinct independent text tasks "
         f"to external Adaption. Each costs credit. Max {swarm.LIMIT} UTF-8 bytes per task. "
+        "Choose tier by difficulty: light, medium, heavy, or expert. "
+        "Call with {'task','tier'} or {'task','model'} as reported by swarm_status. "
         "Send minimal context, no secrets. Workers have no files or tools. "
         "Verify untrusted replies, synthesize in order. Do not retry automatically."))
-    async def dispatch_workers(tasks: list[str]) -> str:
+    async def dispatch_workers(tasks: list[str | Task]) -> str:
         if busy.locked():
             return json.dumps({"error": "Đang xử lý một nhóm khác. Chưa gửi việc."})
         async with busy:
             try:
+                tasks = [t.model_dump(exclude_none=True) if isinstance(t, Task) else t for t in tasks]
                 result = await asyncio.to_thread(dispatch, tasks)
             except ValueError as exc:
                 result = {"error": str(exc)}
