@@ -55,7 +55,6 @@ from contextlib import ExitStack
 from copy import copy
 from email.utils import parsedate_to_datetime
 import getpass
-from itertools import cycle
 import http.client
 import json
 import math
@@ -237,7 +236,7 @@ def adaption_credit(key_name):
     return {"error": "invalid_estimate"}
 
 
-def request_worker(task, model, opt, key_name, budget):
+def request_worker(task, model, opt, key_name, budget, timeout=120):
     """Mỗi việc gọi một lần, không chuyển hướng hoặc tự đổi nhà cung cấp."""
     messages = []
     if opt.prompt:
@@ -257,10 +256,10 @@ def request_worker(task, model, opt, key_name, budget):
             host, path = "vaaya.ai", "/api/llm/v1/chat/completions"
             body["max_tokens"] = opt.tokens
         headers["Authorization"] = "Bearer " + os.environ[key_name].strip()
-        conn = http.client.HTTPSConnection(host, timeout=120)
+        conn = http.client.HTTPSConnection(host, timeout=timeout)
     else:
         host, path = "127.0.0.1:11434", "/api/chat"
-        conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=120)
+        conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=timeout)
         body["options"] = {"num_ctx": opt.context, "num_predict": opt.tokens}
         if model.startswith("qwen"):
             body["think"] = False
@@ -322,25 +321,97 @@ def resolve_task(t, opt, i):
     return text.strip(), model, limits[tier]
 
 
-def timed_worker(task, model, opt, key_name, budget, tokens):
+def timed_worker(task, model, opt, key_name, budget, tokens, timeout=120):
     start = time.monotonic()
     opts = copy(opt)
     opts.tokens = tokens
-    result = request_worker(task, model, opts, key_name, budget)
+    if timeout == 120:
+        result = request_worker(task, model, opts, key_name, budget)
+    else:
+        result = request_worker(task, model, opts, key_name, budget, timeout=timeout)
     if hasattr(opt, "tiers"):
         result["elapsed_ms"] = int((time.monotonic() - start) * 1000)
     return result
 
 
-def make_dispatcher(opt, stack):
+class KeyScheduler:
+    """Coordinate queued/running swarm work and exclusive single-key reservations."""
+    def __init__(self, keys):
+        self.lock = Lock()
+        self.swarm_inflight = [0] * keys
+        self.single_reserved = [False] * keys
+        self.credit_inflight = [0] * keys
+        self.next_key = 0
+
+    def reserve_swarm(self, count):
+        with self.lock:
+            available = [i for i, reserved in enumerate(self.single_reserved) if not reserved]
+            if not available:
+                return []
+            assigned = []
+            for _ in range(count):
+                for offset in range(len(self.swarm_inflight)):
+                    i = (self.next_key + offset) % len(self.swarm_inflight)
+                    if not self.single_reserved[i]:
+                        self.next_key = (i + 1) % len(self.swarm_inflight)
+                        self.swarm_inflight[i] += 1
+                        assigned.append(i)
+                        break
+            return assigned
+
+    def release_swarm(self, i):
+        with self.lock:
+            self.swarm_inflight[i] -= 1
+
+    def reserve_single(self, i):
+        with self.lock:
+            if self.single_reserved[i] or self.swarm_inflight[i] or self.credit_inflight[i]:
+                return False
+            self.single_reserved[i] = True
+            return True
+
+    def release_single(self, i):
+        with self.lock:
+            self.single_reserved[i] = False
+
+    def reserve_credit(self, i):
+        with self.lock:
+            if self.single_reserved[i]:
+                return False
+            self.credit_inflight[i] += 1
+            return True
+
+    def release_credit(self, i):
+        with self.lock:
+            self.credit_inflight[i] -= 1
+
+    def snapshot(self, budgets):
+        with self.lock:
+            states = [(i + 1, self.swarm_inflight[i], self.single_reserved[i],
+                       self.credit_inflight[i])
+                      for i in range(len(self.swarm_inflight))]
+        rows = []
+        for i, inflight, reserved, credit_inflight in states:
+            row = {"key_index": i, "swarm_inflight": inflight,
+                   "single_reserved": reserved, "credit_inflight": credit_inflight,
+                   "retry_after_s": 0}
+            budget = budgets[i - 1]
+            if budget:
+                with budget.lock:
+                    wait = max(0, math.ceil(budget.blocked_until - time.monotonic()))
+                row["retry_after_s"] = wait
+            rows.append(row)
+        return rows
+
+
+def make_dispatcher(opt, stack, scheduler=None, budgets=None):
     # Mỗi khóa có hàng đợi riêng. Một việc chậm không chiếm chỗ của khóa khác.
     pools = [stack.enter_context(ThreadPoolExecutor(max_workers=opt.jobs)) for _ in range(opt.keys)]
-    slots = cycle(range(opt.keys))
-    lock = Lock()
+    scheduler = scheduler or KeyScheduler(opt.keys)
     names = opt.key_names or [None]
     # Chỉ gộp bộ đếm khi người dùng khai báo các khóa chung hạn mức.
-    budgets = [AdaptionBudget() if opt.adaption else None for _ in names]
-    if opt.shared_limit:
+    budgets = budgets or [AdaptionBudget() if opt.adaption else None for _ in names]
+    if opt.shared_limit and len(set(map(id, budgets))) != 1:
         budgets = [budgets[0]] * len(names)
 
     def dispatch(tasks):
@@ -349,12 +420,21 @@ def make_dispatcher(opt, stack):
         rows = [resolve_task(t, opt, i) for i, t in enumerate(tasks)]
         if len({(model, text) for text, model, _ in rows}) != len(rows):
             raise ValueError("Chỉ gửi mỗi việc một lần cho cùng một model.")
+        assigned = scheduler.reserve_swarm(len(rows))
+        if not assigned:
+            return {"error": "Mọi key đang được dành riêng. Chưa gửi việc."}
         pending = []
-        with lock:
-            for task, model, toks in rows:
-                i = next(slots)
+        submitted = 0
+        try:
+            for (task, model, toks), i in zip(rows, assigned):
                 future = pools[i].submit(timed_worker, task, model, opt, names[i], budgets[i], toks)
+                future.add_done_callback(lambda _future, key=i: scheduler.release_swarm(key))
                 pending.append((i, model, future))
+                submitted += 1
+        except Exception:
+            for i in assigned[submitted:]:
+                scheduler.release_swarm(i)
+            raise
         results = []
         for i, model, future in pending:
             result = future.result()

@@ -2,8 +2,13 @@
 import asyncio
 import hmac
 import json
+import math
 import os
 import re
+import secrets
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Literal
@@ -22,6 +27,14 @@ class Task(BaseModel):
     task: str
     tier: Literal["light", "medium", "heavy", "expert"] | None = None
     model: str | None = None
+
+
+class SingleTask(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    task: str
+    key_index: int
+    model: str
+    max_output_tokens: int = 25000
 
 
 def configure():
@@ -63,18 +76,133 @@ def configure():
 
 def build_app(stack):
     opt, expected = configure()
-    dispatch = swarm.make_dispatcher(opt, stack)
+    scheduler = swarm.KeyScheduler(opt.keys)
+    budgets = [swarm.AdaptionBudget() for _ in opt.key_names]
+    if opt.shared_limit:
+        budgets = [budgets[0]] * len(opt.key_names)
+    dispatch = swarm.make_dispatcher(opt, stack, scheduler, budgets)
     # Host and Origin checks are handled by the outer ASGI layers.
     mcp = FastMCP("railway_swarm", host="0.0.0.0", stateless_http=True,
                   json_response=True, max_request_body_size=524288, log_level="WARNING")
     busy = asyncio.Lock()
     checking_credits = asyncio.Lock()
+    single_pool = stack.enter_context(ThreadPoolExecutor(max_workers=opt.keys))
+    jobs_lock = threading.Lock()
+    jobs = {}
+    job_order = []
+    max_retained_jobs = 100
+
+    credit_pool = stack.enter_context(ThreadPoolExecutor(max_workers=opt.keys))
+
+    def finish_job(job_id, key_i, future):
+        try:
+            result = future.result()
+            status = "failed" if result.get("error") else "completed"
+            safe_result = result
+        except Exception:
+            status, safe_result = "failed", {"error": "Single request failed."}
+        scheduler.release_single(key_i)
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if job:
+                job["status"] = "cancelled" if job.get("cancel_requested") else status
+                job["result"] = safe_result
+
+    def run_single_job(request):
+        prompt = request.task
+        if not isinstance(prompt, str) or not prompt.strip():
+            return {"error": "task must be nonempty."}
+        try:
+            prompt_bytes = prompt.encode("utf-8")
+        except UnicodeEncodeError:
+            return {"error": "task must be valid UTF-8."}
+        if len(prompt_bytes) > 65536:
+            return {"error": "task exceeds 65536 UTF-8 bytes."}
+        if type(request.key_index) is not int or not 1 <= request.key_index <= opt.keys:
+            return {"error": "key_index must identify a configured key."}
+        if request.model not in set(opt.tiers.values()):
+            return {"error": "model is not in the configured tier allowlist."}
+        if type(request.max_output_tokens) is not int or not 1 <= request.max_output_tokens <= 25000:
+            return {"error": "max_output_tokens must be between 1 and 25000."}
+        key_i = request.key_index - 1
+        with budgets[key_i].lock:
+            wait = max(0, math.ceil(budgets[key_i].blocked_until - time.monotonic()))
+        if wait:
+            return {"error": "Selected key is blocked by the Adaption rate limit.",
+                    "retry_after_s": wait}
+        if not scheduler.reserve_single(key_i):
+            return {"error": "Selected key has queued or running swarm work or is reserved."}
+        job_id = secrets.token_urlsafe(18)
+        try:
+            with jobs_lock:
+                while len(jobs) >= max_retained_jobs:
+                    stale = next((old for old in job_order
+                                  if old in jobs and jobs[old]["status"] != "running"), None)
+                    if stale is None:
+                        scheduler.release_single(key_i)
+                        return {"error": "Single job capacity is full."}
+                    jobs.pop(stale, None)
+                    job_order.remove(stale)
+                jobs[job_id] = {"status": "running", "result": None,
+                                "cancel_requested": False}
+                job_order.append(job_id)
+            future = single_pool.submit(swarm.timed_worker, prompt, request.model, opt,
+                                        opt.key_names[key_i], budgets[key_i],
+                                        request.max_output_tokens, 600)
+            future.add_done_callback(lambda done, jid=job_id, i=key_i: finish_job(jid, i, done))
+        except Exception:
+            with jobs_lock:
+                jobs.pop(job_id, None)
+                if job_id in job_order:
+                    job_order.remove(job_id)
+            scheduler.release_single(key_i)
+            return {"error": "Could not start single request."}
+        return {"job_id": job_id, "status": "running"}
 
     @mcp.tool()
     async def swarm_status() -> dict[str, object]:
         """Show configuration without calling a model or verifying Adaption credit."""
         return dict(model=opt.models[0], keys=opt.keys, max_tasks=opt.max_tasks,
-                    shared_limit=opt.shared_limit, busy=busy.locked(), tiers=opt.tiers)
+                    shared_limit=opt.shared_limit, busy=busy.locked(), tiers=opt.tiers,
+                    key_states=scheduler.snapshot(budgets))
+
+    @mcp.tool()
+    async def run_single(task: str, key_index: int, model: str,
+                         max_output_tokens: int = 25000) -> dict[str, object]:
+        """Only on user request, send one task to Adaption; it costs credit and must contain no secrets."""
+        try:
+            request = SingleTask(task=task, key_index=key_index, model=model,
+                                 max_output_tokens=max_output_tokens)
+        except Exception:
+            return {"error": "Invalid single request."}
+        return await asyncio.to_thread(run_single_job, request)
+
+    @mcp.tool()
+    async def single_status(job_id: str) -> dict[str, object]:
+        """Read status and result for an in-memory single request."""
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if not job:
+                return {"error": "Unknown or expired job_id."}
+            response = {"job_id": job_id, "status": job["status"]}
+            if job["status"] != "running":
+                response["result"] = job["result"]
+            elif job["cancel_requested"]:
+                response["cancel_requested"] = True
+            return response
+
+    @mcp.tool()
+    async def cancel_single(job_id: str) -> dict[str, object]:
+        """Mark a running request for cancellation; local completion releases its key."""
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if not job:
+                return {"error": "Unknown or expired job_id."}
+            if job["status"] != "running":
+                return {"job_id": job_id, "status": job["status"]}
+            job["cancel_requested"] = True
+            return {"job_id": job_id, "status": "running",
+                    "cancel_requested": True}
 
     @mcp.tool()
     async def swarm_credits() -> dict[str, object]:
@@ -85,12 +213,34 @@ def build_app(stack):
         if checking_credits.locked():
             return {"error": "busy"}
         async with checking_credits:
-            rows = await asyncio.gather(*(
-                asyncio.to_thread(swarm.adaption_credit, name) for name in opt.key_names
-            ))
-            return {"scope": "organization", "results": [
-                {"key_index": i, **row} for i, row in enumerate(rows, 1)
-            ]}
+            rows = []
+            futures = []
+            for i, name in enumerate(opt.key_names):
+                if not scheduler.reserve_credit(i):
+                    rows.append((i, None))
+                    continue
+                try:
+                    future = credit_pool.submit(swarm.adaption_credit, name)
+                except Exception:
+                    scheduler.release_credit(i)
+                    rows.append((i, None))
+                    continue
+                future.add_done_callback(lambda _future, key=i: scheduler.release_credit(key))
+                rows.append((i, future))
+                futures.append(future)
+            if futures:
+                await asyncio.gather(*(asyncio.wrap_future(future) for future in futures),
+                                     return_exceptions=True)
+            report = []
+            for i, future in rows:
+                if future is None:
+                    report.append({"key_index": i + 1, "error": "busy"})
+                    continue
+                try:
+                    report.append({"key_index": i + 1, **future.result()})
+                except Exception:
+                    report.append({"key_index": i + 1, "error": "connection_error"})
+            return {"scope": "organization", "results": report}
 
     @mcp.tool(description=(
         f"Only on user request, send 1–{opt.max_tasks} distinct independent text tasks "
