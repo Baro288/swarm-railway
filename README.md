@@ -110,6 +110,12 @@ Gọi `swarm_status` trước để xem model, tier, số key và `max_tasks` hi
 | `heavy` | `deepseek-v4.1-flash-1017` | 5120 token |
 | `expert` | `glm-5.3-flash` | 6656 token |
 
+### Chạy một prompt trên key được chọn
+
+`run_single` chỉ gọi khi người dùng yêu cầu; mỗi lần gửi có thể tốn credit và task không được chứa bí mật. Tool nhận `task`, `key_index` (1-based), `model` thuộc danh sách model trong `tiers`, và `max_output_tokens` tùy chọn (mặc định `25000`, giới hạn `1`–`25000`). Task phải có nội dung và tối đa 64 KiB UTF-8. Tool trả `job_id` ngay; dùng `single_status(job_id)` để đọc trạng thái và kết quả. `cancel_single(job_id)` đánh dấu yêu cầu hủy. Nếu request đã bắt đầu, server chờ nó kết thúc rồi mới nhả key; thao tác này không hủy request ở provider.
+
+`swarm_status.key_states` hiển thị `key_index`, số job swarm đang chạy hoặc xếp hàng, `single_reserved`, và `retry_after_s` khi key đang bị chặn bởi 429. Một key chỉ chạy single khi không có job swarm đang chạy/xếp hàng; job swarm cũng bỏ qua key đang reserve. Nếu không thể reserve thì request không được gửi. Trạng thái và kết quả job chỉ ở bộ nhớ của tiến trình; dùng một replica Railway và khởi động lại sẽ làm mất các job đang theo dõi. Giới hạn đầu ra 25000 token là yêu cầu gửi tới provider; giới hạn thực tế có thể thấp hơn tùy model/provider.
+
 `dispatch_workers` nhận từ 1 đến `max_tasks` phần việc khác nhau. Mỗi phần việc có thể là chuỗi thuần (model mặc định, tối đa 512 token đầu ra) hoặc object có đúng một trường chọn tier/model:
 
 ```json
