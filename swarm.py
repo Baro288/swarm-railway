@@ -318,7 +318,7 @@ def resolve_task(t, opt, i):
         tier = next(k for k, v in opt.tiers.items() if v == model)
     else:
         raise ValueError("Tier hoặc model không hợp lệ.")
-    limits = {'light': 512, 'medium': 1024, 'heavy': 2048, 'expert': 4096}
+    limits = {'light': 1024, 'medium': 3072, 'heavy': 5120, 'expert': 6656}
     return text.strip(), model, limits[tier]
 
 
