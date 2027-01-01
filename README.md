@@ -105,10 +105,10 @@ Gọi `swarm_status` trước để xem model, tier, số key và `max_tasks` hi
 
 | Tier | Model mặc định | Giới hạn đầu ra |
 |---|---|---:|
-| `light` | `qwen4-35b-a3b` | 512 token |
-| `medium` | `glm-5.3-flash` | 1024 token |
-| `heavy` | `deepseek-v4.1-flash-1017` | 2048 token |
-| `expert` | `glm-5.3-flash` | 4096 token |
+| `light` | `qwen4-35b-a3b` | 1024 token |
+| `medium` | `glm-5.3-flash` | 3072 token |
+| `heavy` | `deepseek-v4.1-flash-1017` | 5120 token |
+| `expert` | `glm-5.3-flash` | 6656 token |
 
 `dispatch_workers` nhận từ 1 đến `max_tasks` phần việc khác nhau. Mỗi phần việc có thể là chuỗi thuần (model mặc định, tối đa 512 token đầu ra) hoặc object có đúng một trường chọn tier/model:
 

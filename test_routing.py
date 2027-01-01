@@ -24,15 +24,17 @@ class RoutingTests(unittest.TestCase):
             {"task": "b", "model": self.opt.tiers["heavy"]},
             {"task": "c", "tier": "expert"},
         ])["results"]
-        self.assertEqual([r["limit"] for r in rows], [512, 2048, 4096])
+        self.assertEqual([r["limit"] for r in rows], [512, 5120, 6656])
         self.assertEqual([r["key_index"] for r in rows], [1, 2, 3])
         self.assertEqual([r["model"] for r in rows],
                          [self.opt.models[0], self.opt.tiers["heavy"], self.opt.tiers["expert"]])
 
         self.assertEqual(swarm.resolve_task({"task": "t", "tier": "medium"}, self.opt, 0),
-                         ("t", "glm-5.3-flash", 1024))
+                         ("t", "glm-5.3-flash", 3072))
+        self.assertEqual(swarm.resolve_task({"task": "t", "tier": "light"}, self.opt, 0),
+                         ("t", "qwen4-35b-a3b", 1024))
         self.assertEqual(swarm.resolve_task({"task": "t", "tier": "expert"}, self.opt, 0),
-                         ("t", "glm-5.3-flash", 4096))
+                         ("t", "glm-5.3-flash", 6656))
 
     def test_bad(self):
         with patch.object(swarm, "request_worker") as worker:
