@@ -50,7 +50,7 @@ class SingleTask(BaseModel):
     task: SingleTaskText
     key_index: StrictInt
     model: SingleModel
-    max_output_tokens: SingleOutput = swarm.SINGLE_DEFAULT_OUTPUT
+    max_output_tokens: SingleOutput | None = swarm.SINGLE_DEFAULT_OUTPUT
 
 
 def configure():
@@ -108,7 +108,6 @@ def build_app(stack):
     job_order = []
     max_retained_jobs = 100
     max_retained_result_bytes = 16 * 1024 * 1024
-    single_opt = SimpleNamespace(**vars(opt), single_mode=True)
 
     credit_pool = stack.enter_context(ThreadPoolExecutor(max_workers=opt.keys))
 
@@ -119,6 +118,7 @@ def build_app(stack):
             safe_result = result
         except Exception:
             status, safe_result = "failed", {"error": "Single request failed."}
+        budgets[key_i].release(job_id)  # idempotent even if worker already released
         scheduler.release_single(key_i)
         with jobs_lock:
             job = jobs.get(job_id)
@@ -148,47 +148,50 @@ def build_app(stack):
         if request.model not in SINGLE_MODELS:
             return {"error": "model is not in the Single hosted model allowlist."}
         key_i = request.key_index - 1
-        effective_limit = min(swarm.SINGLE_CONTEXT_LIMIT, budgets[key_i].TPM)
-        available = max(0, effective_limit - input_reserve)
-        if request.max_output_tokens > available:
-            return {"error": "Requested output exceeds available Single context or local token budget.",
-                    "context_limit_tokens": swarm.SINGLE_CONTEXT_LIMIT,
-                    "effective_limit_tokens": effective_limit,
-                    "estimated_input_tokens_reserved": input_reserve,
-                    "max_output_tokens_available": available}
-        with budgets[key_i].lock:
-            wait = max(0, math.ceil(budgets[key_i].blocked_until - time.monotonic()))
-        if wait:
-            return {"error": "Selected key is blocked by the Adaption rate limit.",
-                    "retry_after_s": wait}
         if not scheduler.reserve_single(key_i):
             return {"error": "Selected key has queued or running swarm work or is reserved."}
         job_id = secrets.token_urlsafe(18)
+        try:
+            booked = budgets[key_i].reserve_single(input_reserve, request.max_output_tokens, job_id)
+        except Exception:
+            budgets[key_i].release(job_id)
+            scheduler.release_single(key_i)
+            return {"error": "Could not reserve Single budget; no request sent."}
+        if booked.get("error"):
+            scheduler.release_single(key_i)
+            return booked
+        output_tokens = booked["max_output_tokens"]
+        mode = "auto" if request.max_output_tokens is None else "manual"
+        single_opt = SimpleNamespace(**vars(opt), single_mode=True, single_reservation_id=job_id)
         try:
             with jobs_lock:
                 while len(jobs) >= max_retained_jobs:
                     stale = next((old for old in job_order
                                   if old in jobs and jobs[old]["status"] != "running"), None)
                     if stale is None:
+                        budgets[key_i].release(job_id)
                         scheduler.release_single(key_i)
                         return {"error": "Single job capacity is full."}
                     jobs.pop(stale, None)
                     job_order.remove(stale)
                 jobs[job_id] = {"status": "running", "result": None,
-                                "cancel_requested": False}
+                                "cancel_requested": False, "max_output_tokens": output_tokens,
+                                "budget_mode": mode}
                 job_order.append(job_id)
             future = single_pool.submit(swarm.timed_worker, prompt, request.model, single_opt,
                                         opt.key_names[key_i], budgets[key_i],
-                                        request.max_output_tokens, 600)
+                                        output_tokens, 600)
             future.add_done_callback(lambda done, jid=job_id, i=key_i: finish_job(jid, i, done))
         except Exception:
             with jobs_lock:
                 jobs.pop(job_id, None)
                 if job_id in job_order:
                     job_order.remove(job_id)
+            budgets[key_i].release(job_id)
             scheduler.release_single(key_i)
             return {"error": "Could not start single request."}
-        return {"job_id": job_id, "status": "running"}
+        return {"job_id": job_id, "status": "running", "max_output_tokens": output_tokens,
+                "budget_mode": mode}
 
     @mcp.tool()
     async def swarm_status() -> dict[str, object]:
@@ -199,12 +202,13 @@ def build_app(stack):
                     single_models=list(SINGLE_MODELS),
                     single_context_limit=swarm.SINGLE_CONTEXT_LIMIT,
                     single_default_max_output_tokens=swarm.SINGLE_DEFAULT_OUTPUT,
+                    single_default_budget_mode="auto",
                     single_local_tpm=budgets[0].TPM)
 
     @mcp.tool()
     async def run_single(task: SingleTaskText, key_index: StrictInt, model: SingleModel,
-                         max_output_tokens: SingleOutput = swarm.SINGLE_DEFAULT_OUTPUT) -> dict[str, object]:
-        """Only on user request. Budget includes reasoning; common context 256,000, local TPM/input reserve reduce available output. Costs credit; no secrets."""
+                         max_output_tokens: SingleOutput | None = swarm.SINGLE_DEFAULT_OUTPUT) -> dict[str, object]:
+        """Only on user request. Omit output for Auto (remaining local context/TPM after input reserve); manual cap optional. Includes reasoning, costs credit, no secrets or auto retries."""
         try:
             request = SingleTask(task=task, key_index=key_index, model=model,
                                  max_output_tokens=max_output_tokens)
@@ -219,7 +223,8 @@ def build_app(stack):
             job = jobs.get(job_id)
             if not job:
                 return {"error": "Unknown or expired job_id."}
-            response = {"job_id": job_id, "status": job["status"]}
+            response = {"job_id": job_id, "status": job["status"],
+                        "max_output_tokens": job["max_output_tokens"], "budget_mode": job["budget_mode"]}
             if job["status"] != "running":
                 response["result"] = job["result"]
             elif job["cancel_requested"]:

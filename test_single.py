@@ -131,7 +131,8 @@ class RegisteredToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["retry_after_s"] for row in status["key_states"]], [0] * 4)
         self.assertEqual(status["single_context_limit"], 256000)
         self.assertEqual(status["single_local_tpm"], 220000)
-        self.assertEqual(status["single_default_max_output_tokens"], 25000)
+        self.assertIsNone(status["single_default_max_output_tokens"])
+        self.assertEqual(status["single_default_budget_mode"], "auto")
         self.assertEqual(set(status["single_models"]), {
             "gemma-4-31b-it", "gemma-4-26b-a4b-it", "qwen4-35b-a3b",
             "deepseek-v4.1-flash-1017", "glm-5.3-flash", "qwen-SEA-LION-v5-397b-a17b-plus"})
@@ -238,13 +239,16 @@ class RegisteredToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(worker.call_args.args[5], available)
             self.assertTrue(worker.call_args.args[2].single_mode)
             launched = await self.tools["run_single"](
-                task="short", key_index=1, model="qwen-SEA-LION-v5-397b-a17b-plus")
+                task="short", key_index=2, model="qwen-SEA-LION-v5-397b-a17b-plus")
             self.assertIn("job_id", launched)
             for _ in range(100):
                 if (await self.tools["single_status"](launched["job_id"]))["status"] != "running":
                     break
                 await asyncio.sleep(0.01)
-            self.assertEqual(worker.call_args.args[5], 25000)
+            expected = swarm.single_output_available("short", opt.prompt, self.budgets[1].TPM)
+            self.assertEqual(worker.call_args.args[5], expected)
+            self.assertEqual(launched["max_output_tokens"], expected)
+            self.assertEqual(launched["budget_mode"], "auto")
 
     async def test_single_uses_lower_runtime_tpm_before_key_reservation(self):
         self.budgets[0].TPM = 4000
@@ -260,8 +264,9 @@ class RegisteredToolTests(unittest.IsolatedAsyncioTestCase):
         payload = {"answer": "x" * (3500 * 1024)}
         ids = []
         with patch.object(swarm, "timed_worker", return_value=payload):
-            for _ in range(5):
-                job = await self.tools["run_single"](task="x", key_index=1, model="glm-5.3-flash")
+            for index in range(5):
+                job = await self.tools["run_single"](task="x", key_index=index % 4 + 1,
+                                                    model="glm-5.3-flash", max_output_tokens=1)
                 ids.append(job["job_id"])
                 for _ in range(100):
                     status = await self.tools["single_status"](job["job_id"])
@@ -349,14 +354,16 @@ class SingleContextProviderTests(unittest.TestCase):
         task, prompt = "hello", "system"
         tokens = swarm.single_output_available(task, prompt, budget.TPM)
         opt = SimpleNamespace(prompt=prompt, adaption=["model"], tokens=tokens, single_mode=True)
-        with patch.object(budget, "reserve", return_value=0) as reserve,              patch("http.client.HTTPSConnection") as https:
+        with patch.object(budget, "reserve_single", wraps=budget.reserve_single) as reserve,              patch("http.client.HTTPSConnection") as https:
             response = https.return_value.getresponse.return_value
             response.status = 200
             response.read.return_value = json.dumps({
                 "choices": [{"message": {"content": "x" * 1_100_000}, "finish_reason": "length"}],
                 "usage": {"prompt_tokens": 9, "completion_tokens": tokens}}).encode()
             result = swarm.request_worker(task, "model", opt, "ADAPTION_API_KEY_1", budget, timeout=600)
-            reserve.assert_called_once_with(220000)
+            self.assertEqual(reserve.call_args.args[:2], (swarm.single_input_reserve(task, prompt), tokens))
+            self.assertEqual(sum(n for _, n in budget.recent), 220000)
+            self.assertEqual(budget.active, {})
             request = https.return_value.request.call_args
             self.assertEqual(request.args[0:2], ("POST", "/api/v1/chat/completions"))
             body = json.loads(request.args[2])
@@ -398,6 +405,92 @@ class SingleContextProviderTests(unittest.TestCase):
             self.assertEqual(https.return_value.request.call_count, 1)
 
 
+class AutoReservationTests(unittest.TestCase):
+    def test_auto_uses_remaining_budget_and_manual_default_is_not_implied(self):
+        with patch("swarm.time.monotonic", return_value=1000), patch("swarm.time.sleep") as sleep:
+            budget = swarm.AdaptionBudget()
+            first = budget.reserve_single(1000, 25000, "manual")
+            self.assertEqual(first, {"max_output_tokens": 25000})
+            second = budget.reserve_single(2000, None, "auto")
+            self.assertEqual(second, {"max_output_tokens": 192000})
+            self.assertEqual(budget._used(1000), 220000)
+            denied = budget.reserve_single(1, None, "zero")
+            self.assertEqual(denied["max_output_tokens_available"], 0)
+            self.assertGreater(denied["retry_after_s"], 0)
+            self.assertNotIn("zero", budget.active)
+            sleep.assert_not_called()
+
+    def test_active_long_call_does_not_fall_out_of_rolling_window(self):
+        clock = [1000]
+        with patch("swarm.time.monotonic", side_effect=lambda: clock[0]):
+            budget = swarm.AdaptionBudget()
+            self.assertEqual(budget.reserve(60000, hold_id="swarm"), 0)
+            clock[0] += 61
+            booked = budget.reserve_single(1000, None, "single")
+            self.assertEqual(booked, {"max_output_tokens": 159000})
+            self.assertEqual(budget._used(clock[0]), 220000)
+            budget.release("swarm")
+            budget.release("single")
+            self.assertEqual(budget._used(clock[0]), 220000)
+            self.assertFalse(budget.active)
+            clock[0] += 61
+            self.assertEqual(budget.reserve_single(1000, None, "fresh"), {"max_output_tokens": 219000})
+
+    def test_two_auto_reservations_cannot_both_drain_shared_budget(self):
+        with patch("swarm.time.monotonic", return_value=1000), patch("swarm.time.sleep") as sleep:
+            budget = swarm.AdaptionBudget()
+            gate = threading.Barrier(2)
+            outcomes = []
+            def submit(key):
+                gate.wait()
+                outcomes.append(budget.reserve_single(1000, None, key))
+            threads = [threading.Thread(target=submit, args=(key,)) for key in ("a", "b")]
+            for worker in threads: worker.start()
+            for worker in threads: worker.join()
+            self.assertEqual(sum("max_output_tokens" in item for item in outcomes), 1)
+            self.assertEqual(sum("error" in item for item in outcomes), 1)
+            self.assertEqual(budget._used(1000), 220000)
+            sleep.assert_not_called()
+
+    def test_auto_respects_rate_slot_and_impossible_input(self):
+        with patch("swarm.time.monotonic", return_value=1000), patch("swarm.time.sleep") as sleep:
+            budget = swarm.AdaptionBudget()
+            for index in range(budget.BURST):
+                self.assertEqual(budget.reserve_single(1000, 1, str(index)), {"max_output_tokens": 1})
+            gated = budget.reserve_single(1000, None, "rate")
+            self.assertGreater(gated["retry_after_s"], 0)
+            self.assertNotIn("rate", budget.active)
+            impossible = budget.reserve_single(220000, None, "too-long")
+            self.assertEqual(impossible["max_output_tokens_available"], 0)
+            self.assertNotIn("retry_after_s", impossible)
+            sleep.assert_not_called()
+
+    @patch.dict(os.environ, {"ADAPTION_API_KEY_1": "fake"}, clear=True)
+    def test_prebooked_worker_never_double_reserves_and_late_429_blocks(self):
+        budget = swarm.AdaptionBudget()
+        task, prompt = "x", "sys"
+        reserved = swarm.single_input_reserve(task, prompt)
+        first = budget.reserve_single(reserved, 5000, "one")
+        opt = SimpleNamespace(prompt=prompt, adaption=["model"], tokens=first["max_output_tokens"],
+                              single_mode=True, single_reservation_id="one")
+        with patch("http.client.HTTPSConnection") as https:
+            response = https.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}'
+            self.assertEqual(swarm.request_worker(task, "model", opt, "ADAPTION_API_KEY_1", budget)["answer"], "ok")
+            self.assertEqual(sum(n for _, n in budget.recent), reserved + 5000)
+            self.assertNotIn("one", budget.active)
+            self.assertEqual(https.return_value.request.call_count, 1)
+            budget.reserve_single(reserved, 5000, "two")
+            budget.pause(30)
+            opt.single_reservation_id = "two"
+            result = swarm.request_worker(task, "model", opt, "ADAPTION_API_KEY_1", budget)
+            self.assertGreater(result["retry_after_s"], 0)
+            self.assertEqual(https.return_value.request.call_count, 1)
+            self.assertNotIn("two", budget.active)
+
+
+
 class ActualSingleMcpSchemaTests(unittest.TestCase):
     @patch.dict(os.environ, ENV, clear=True)
     def test_real_mcp_schema_and_tool_call(self):
@@ -415,9 +508,11 @@ class ActualSingleMcpSchemaTests(unittest.TestCase):
             schema = next(t["inputSchema"] for t in rpc("tools/list")["result"]["tools"] if t["name"]=="run_single")
             props = schema["properties"]
             self.assertEqual(props["task"]["maxLength"], 256000)
-            self.assertEqual(props["max_output_tokens"]["maximum"], 256000)
-            self.assertEqual(props["max_output_tokens"]["minimum"], 1)
-            self.assertEqual(props["max_output_tokens"]["default"], 25000)
+            cap = next(v for v in props["max_output_tokens"]["anyOf"] if v.get("type") == "integer")
+            self.assertEqual(cap["maximum"], 256000)
+            self.assertEqual(cap["minimum"], 1)
+            self.assertIsNone(props["max_output_tokens"]["default"])
+            self.assertNotIn("max_output_tokens", schema["required"])
             self.assertCountEqual(props["model"]["enum"], server.SINGLE_MODELS)
             with patch.object(swarm, "timed_worker", return_value={"answer": "mock"}) as worker:
                 result = rpc("tools/call", {"name": "run_single", "arguments": {
@@ -428,6 +523,10 @@ class ActualSingleMcpSchemaTests(unittest.TestCase):
                 result = rpc("tools/call", {"name": "run_single", "arguments": {
                     "task": "x", "key_index": 1, "model": "glm-5.3-flash", "max_output_tokens": 100000}})
                 self.assertIn("job_id", json.dumps(result["result"]))
+                result = rpc("tools/call", {"name": "run_single", "arguments": {
+                    "task": "x", "key_index": 2, "model": "glm-5.3-flash"}})
+                self.assertIn("auto", json.dumps(result["result"]))
+                self.assertIn("max_output_tokens", json.dumps(result["result"]))
 
 
 
