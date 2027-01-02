@@ -112,9 +112,21 @@ Gọi `swarm_status` trước để xem model, tier, số key và `max_tasks` hi
 
 ### Chạy một prompt trên key được chọn
 
-`run_single` chỉ gọi khi người dùng yêu cầu; mỗi lần gửi có thể tốn credit và task không được chứa bí mật. Tool nhận `task`, `key_index` (1-based), `model` thuộc danh sách model trong `tiers`, và `max_output_tokens` tùy chọn (mặc định `25000`, giới hạn `1`–`25000`). Task phải có nội dung và tối đa 64 KiB UTF-8. Tool trả `job_id` ngay; dùng `single_status(job_id)` để đọc trạng thái và kết quả. `cancel_single(job_id)` đánh dấu yêu cầu hủy. Nếu request đã bắt đầu, server chờ nó kết thúc rồi mới nhả key; thao tác này không hủy request ở provider.
+`run_single` chỉ gọi khi người dùng yêu cầu; mỗi lần gửi có thể tốn credit và task không được chứa bí mật. Tool nhận `task`, `key_index` (1-based), `model` thuộc danh sách Single độc lập với các tier Swarm, và `max_output_tokens` tùy chọn (mặc định `25000`, schema cho phép `1`–`256000`). Danh sách Single gồm:
 
-`swarm_status.key_states` hiển thị `key_index`, số job swarm đang chạy hoặc xếp hàng, `single_reserved`, và `retry_after_s` khi key đang bị chặn bởi 429. Một key chỉ chạy single khi không có job swarm đang chạy/xếp hàng; job swarm cũng bỏ qua key đang reserve. Nếu không thể reserve thì request không được gửi. Trạng thái và kết quả job chỉ ở bộ nhớ của tiến trình; dùng một replica Railway và khởi động lại sẽ làm mất các job đang theo dõi. Giới hạn đầu ra 25000 token là yêu cầu gửi tới provider; giới hạn thực tế có thể thấp hơn tùy model/provider.
+- `gemma-4-31b-it`, `gemma-4-26b-a4b-it`
+- `qwen4-35b-a3b`, `qwen-SEA-LION-v5-397b-a17b-plus`
+- `deepseek-v4.1-flash-1017`, `glm-5.3-flash`
+
+Không cho phép ba ID `qwen3.5-397b`, `glm-5.2`, `nemotron-SEA-LION-v4.8-120b-a12b` trong Single; cấu hình tier và mức output Swarm không đổi. Khả dụng thực tế của từng model phụ thuộc API key/provider.
+
+**Context ≠ output.** Theo [Adaption Models](https://docs.adaptionlabs.ai/inference-stacks/models), context thấp nhất của sáu model còn lại là **256.000 token** (Gemma 4), gồm đầu vào + đầu ra. [Chat Completions](https://docs.adaptionlabs.ai/api/resources/chat/subresources/completions/methods/create) dùng `max_completion_tokens` gồm cả reasoning. Không có cam kết rằng provider luôn sinh được 256.000 token đầu ra; model/provider có thể áp dụng giới hạn thấp hơn.
+
+Server giữ nguyên ngân sách cục bộ 220.000 TPM và 22 RPM (thận trọng hơn Free 250.000 TPM/25 RPM theo docs, áp dụng theo tổ chức). Với Single, trần tổng hữu hiệu là `min(256000, local TPM)`; phần dành cho input được ước tính bảo thủ bằng số byte UTF-8 của task + system prompt + 1024 phần định dạng. Giới hạn output còn lại bằng trần trừ phần input dành trước. Task không còn hard cap 64 KiB cũ, nhưng phải vừa ngân sách này và MCP body tối đa 524.288 byte. Ví dụ, với task/system ngắn, output có thể gần 219k, không phải 256k; task càng dài thì phần output càng giảm. Nếu yêu cầu vượt ngân sách, server **từ chối trước khi reserve/gọi model**, trả `max_output_tokens_available` và các trường giới hạn/ước lượng để người gọi chọn lại; không âm thầm cắt hoặc tự gửi lại. Mặc định vẫn 25k để hạn chế chi phí. Đây là ước tính theo byte, không phải tokenizer chính thức; provider vẫn có thể từ chối hoặc giới hạn thấp hơn. Rate limit theo tổ chức, chung hay tách theo cấu hình hiện tại vẫn được tôn trọng; không tự né 429.
+
+Tool trả `job_id` ngay; dùng `single_status(job_id)` đọc trạng thái và kết quả. `cancel_single(job_id)` đánh dấu yêu cầu hủy. Nếu request đã bắt đầu, server chờ nó kết thúc rồi mới nhả key; thao tác này không hủy request ở provider. Single giữ timeout provider 600 giây; phản hồi tối đa 4 MiB và kết quả lưu tối đa 100 job/16 MiB (job cũ có thể bị loại), không đảm bảo sinh hết ngân sách. Khi finish_reason là length, kết quả có `truncated: true`.
+
+`swarm_status` có thêm `single_models`, `single_context_limit`, `single_default_max_output_tokens`, `single_local_tpm` (đọc cấu hình, không tốn credit); `key_states` vẫn hiển thị `key_index`, số job swarm đang chạy hoặc xếp hàng, `single_reserved`, và `retry_after_s` khi key bị chặn bởi 429. Một key chỉ chạy single khi không có job swarm đang chạy/xếp hàng; job swarm cũng bỏ qua key đang reserve. Nếu không thể reserve thì request không được gửi. Trạng thái và kết quả job chỉ ở bộ nhớ của tiến trình; dùng một replica Railway và khởi động lại sẽ làm mất các job đang theo dõi. Cập nhật Single-Mode-Codex CLI tương ứng trước khi yêu cầu output >25k; server cũ vẫn áp giới hạn cũ.
 
 `dispatch_workers` nhận từ 1 đến `max_tasks` phần việc khác nhau. Mỗi phần việc có thể là chuỗi thuần (model mặc định, tối đa 512 token đầu ra) hoặc object có đúng một trường chọn tier/model:
 

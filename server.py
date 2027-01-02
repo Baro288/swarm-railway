@@ -11,11 +11,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from types import SimpleNamespace
-from typing import Literal
+from typing import Annotated, Literal, get_args
 
 import uvicorn
 from mcp.server.fastmcp import FastMCP
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import JSONResponse
@@ -29,12 +29,28 @@ class Task(BaseModel):
     model: str | None = None
 
 
+# Only the remaining documented hosted models; normal swarm tiers are unchanged.
+SingleModel = Literal[
+    "gemma-4-31b-it", "gemma-4-26b-a4b-it", "qwen4-35b-a3b",
+    "deepseek-v4.1-flash-1017", "glm-5.3-flash", "qwen-SEA-LION-v5-397b-a17b-plus",
+]
+SINGLE_MODELS = get_args(SingleModel)
+SingleTaskText = Annotated[str, Field(
+    min_length=1, max_length=swarm.SINGLE_CONTEXT_LIMIT,
+    description="Nonempty UTF-8 text; the combined conservative context and TPM budget limits its actual size.",
+)]
+SingleOutput = Annotated[int, Field(
+    strict=True, ge=1, le=swarm.SINGLE_CONTEXT_LIMIT,
+    description="Requested output including reasoning; input/system reserve and local TPM reduce the available ceiling.",
+)]
+
+
 class SingleTask(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    task: str
-    key_index: int
-    model: str
-    max_output_tokens: int = 25000
+    task: SingleTaskText
+    key_index: StrictInt
+    model: SingleModel
+    max_output_tokens: SingleOutput = swarm.SINGLE_DEFAULT_OUTPUT
 
 
 def configure():
@@ -91,6 +107,8 @@ def build_app(stack):
     jobs = {}
     job_order = []
     max_retained_jobs = 100
+    max_retained_result_bytes = 16 * 1024 * 1024
+    single_opt = SimpleNamespace(**vars(opt), single_mode=True)
 
     credit_pool = stack.enter_context(ThreadPoolExecutor(max_workers=opt.keys))
 
@@ -107,24 +125,37 @@ def build_app(stack):
             if job:
                 job["status"] = "cancelled" if job.get("cancel_requested") else status
                 job["result"] = safe_result
+                job["result_bytes"] = len(json.dumps(safe_result, ensure_ascii=False).encode("utf-8", errors="replace"))
+                # Larger Single completions must not accumulate unbounded memory.
+                while sum(row.get("result_bytes", 0) for row in jobs.values()) > max_retained_result_bytes:
+                    stale = next((old for old in job_order if old != job_id
+                                  and old in jobs and jobs[old]["status"] != "running"), None)
+                    if stale is None:
+                        break
+                    jobs.pop(stale)
+                    job_order.remove(stale)
 
     def run_single_job(request):
         prompt = request.task
         if not isinstance(prompt, str) or not prompt.strip():
             return {"error": "task must be nonempty."}
         try:
-            prompt_bytes = prompt.encode("utf-8")
+            input_reserve = swarm.single_input_reserve(prompt, opt.prompt)
         except UnicodeEncodeError:
             return {"error": "task must be valid UTF-8."}
-        if len(prompt_bytes) > 65536:
-            return {"error": "task exceeds 65536 UTF-8 bytes."}
         if type(request.key_index) is not int or not 1 <= request.key_index <= opt.keys:
             return {"error": "key_index must identify a configured key."}
-        if request.model not in set(opt.tiers.values()):
-            return {"error": "model is not in the configured tier allowlist."}
-        if type(request.max_output_tokens) is not int or not 1 <= request.max_output_tokens <= 25000:
-            return {"error": "max_output_tokens must be between 1 and 25000."}
+        if request.model not in SINGLE_MODELS:
+            return {"error": "model is not in the Single hosted model allowlist."}
         key_i = request.key_index - 1
+        effective_limit = min(swarm.SINGLE_CONTEXT_LIMIT, budgets[key_i].TPM)
+        available = max(0, effective_limit - input_reserve)
+        if request.max_output_tokens > available:
+            return {"error": "Requested output exceeds available Single context or local token budget.",
+                    "context_limit_tokens": swarm.SINGLE_CONTEXT_LIMIT,
+                    "effective_limit_tokens": effective_limit,
+                    "estimated_input_tokens_reserved": input_reserve,
+                    "max_output_tokens_available": available}
         with budgets[key_i].lock:
             wait = max(0, math.ceil(budgets[key_i].blocked_until - time.monotonic()))
         if wait:
@@ -146,7 +177,7 @@ def build_app(stack):
                 jobs[job_id] = {"status": "running", "result": None,
                                 "cancel_requested": False}
                 job_order.append(job_id)
-            future = single_pool.submit(swarm.timed_worker, prompt, request.model, opt,
+            future = single_pool.submit(swarm.timed_worker, prompt, request.model, single_opt,
                                         opt.key_names[key_i], budgets[key_i],
                                         request.max_output_tokens, 600)
             future.add_done_callback(lambda done, jid=job_id, i=key_i: finish_job(jid, i, done))
@@ -164,12 +195,16 @@ def build_app(stack):
         """Show configuration without calling a model or verifying Adaption credit."""
         return dict(model=opt.models[0], keys=opt.keys, max_tasks=opt.max_tasks,
                     shared_limit=opt.shared_limit, busy=busy.locked(), tiers=opt.tiers,
-                    key_states=scheduler.snapshot(budgets))
+                    key_states=scheduler.snapshot(budgets),
+                    single_models=list(SINGLE_MODELS),
+                    single_context_limit=swarm.SINGLE_CONTEXT_LIMIT,
+                    single_default_max_output_tokens=swarm.SINGLE_DEFAULT_OUTPUT,
+                    single_local_tpm=budgets[0].TPM)
 
     @mcp.tool()
-    async def run_single(task: str, key_index: int, model: str,
-                         max_output_tokens: int = 25000) -> dict[str, object]:
-        """Only on user request, send one task to Adaption; it costs credit and must contain no secrets."""
+    async def run_single(task: SingleTaskText, key_index: StrictInt, model: SingleModel,
+                         max_output_tokens: SingleOutput = swarm.SINGLE_DEFAULT_OUTPUT) -> dict[str, object]:
+        """Only on user request. Budget includes reasoning; common context 256,000, local TPM/input reserve reduce available output. Costs credit; no secrets."""
         try:
             request = SingleTask(task=task, key_index=key_index, model=model,
                                  max_output_tokens=max_output_tokens)

@@ -74,6 +74,20 @@ MODELS = ("qwen3:4b", "qwen3:1.7b", "qwen3:0.6b", "qwen3.5:2b", "qwen3.5:4b",
 FREE_ID = "deepseek/deepseek-v4.1-flash:free"
 LIMIT = 2600  # byte UTF-8 mỗi việc
 MAX_KEYS, MAX_JOBS = 4, 8  # Adaption
+# Lowest hosted context among the Single allowlist (Adaption Models docs).
+SINGLE_CONTEXT_LIMIT = 256_000
+SINGLE_DEFAULT_OUTPUT = 25_000
+SINGLE_CONTEXT_OVERHEAD = 1024
+SINGLE_RESPONSE_LIMIT = 4 * 1024 * 1024
+
+
+def single_input_reserve(task, system_prompt):
+    # Conservative UTF-8 byte estimate, not a provider tokenizer measurement.
+    return len(task.encode("utf-8")) + len(system_prompt.encode("utf-8")) + SINGLE_CONTEXT_OVERHEAD
+
+
+def single_output_available(task, system_prompt, tpm):
+    return max(0, min(SINGLE_CONTEXT_LIMIT, tpm) - single_input_reserve(task, system_prompt))
 # Hướng dẫn gọn tự viết. Chỉ tải văn bản từ hai repo khi có --github-skills.
 SKILLS = {
     "ponytail": (
@@ -246,8 +260,15 @@ def request_worker(task, model, opt, key_name, budget, timeout=120):
     headers = {"Content-Type": "application/json; charset=utf-8"}
     if key_name:
         if opt.adaption:
-            # Dự trù theo byte UTF-8, giới hạn đầu ra và phần định dạng tin nhắn.
-            wait = budget.reserve(len(task.encode()) + len(opt.prompt.encode()) + opt.tokens + 128)
+            # Single uses the same conservative context estimate for the TPM
+            # reservation. Keep the existing smaller swarm reservation unchanged.
+            if getattr(opt, "single_mode", False):
+                reserved_input = single_input_reserve(task, opt.prompt)
+                if not 1 <= opt.tokens <= single_output_available(task, opt.prompt, budget.TPM):
+                    return {"error": "Single context or token budget exceeded; request not sent."}
+            else:
+                reserved_input = len(task.encode()) + len(opt.prompt.encode()) + 128
+            wait = budget.reserve(reserved_input + opt.tokens)
             if wait:
                 return {"error": "Đang chờ hạn mức Adaption. Chưa gửi việc.", "retry_after_s": wait}
             host, path = "api.prod.adaptionlabs.ai", "/api/v1/chat/completions"
@@ -276,7 +297,13 @@ def request_worker(task, model, opt, key_name, budget, timeout=120):
             return {"error": "HTTP 429. Không tự thử lại.", "retry_after_s": delay}
         if status != 200:
             return {"error": f"HTTP {status} từ {host}. Kiểm tra dịch vụ, quyền và model."}
-        data = json.loads(response.read(1_000_000))
+        if getattr(opt, "single_mode", False):
+            raw = response.read(SINGLE_RESPONSE_LIMIT + 1)
+            if len(raw) > SINGLE_RESPONSE_LIMIT:
+                return {"error": "Single response exceeds the local 4 MiB safety limit."}
+            data = json.loads(raw)
+        else:
+            data = json.loads(response.read(1_000_000))
         if key_name:
             choice = data["choices"][0]
             content, end = choice["message"]["content"], choice.get("finish_reason")
