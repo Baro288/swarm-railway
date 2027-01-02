@@ -74,6 +74,20 @@ MODELS = ("qwen3:4b", "qwen3:1.7b", "qwen3:0.6b", "qwen3.5:2b", "qwen3.5:4b",
 FREE_ID = "deepseek/deepseek-v4.1-flash:free"
 LIMIT = 2600  # byte UTF-8 mỗi việc
 MAX_KEYS, MAX_JOBS = 4, 8  # Adaption
+# Lowest hosted context among the Single allowlist (Adaption Models docs).
+SINGLE_CONTEXT_LIMIT = 256_000
+SINGLE_DEFAULT_OUTPUT = None
+SINGLE_CONTEXT_OVERHEAD = 1024
+SINGLE_RESPONSE_LIMIT = 4 * 1024 * 1024
+
+
+def single_input_reserve(task, system_prompt):
+    # Conservative UTF-8 byte estimate, not a provider tokenizer measurement.
+    return len(task.encode("utf-8")) + len(system_prompt.encode("utf-8")) + SINGLE_CONTEXT_OVERHEAD
+
+
+def single_output_available(task, system_prompt, tpm):
+    return max(0, min(SINGLE_CONTEXT_LIMIT, tpm) - single_input_reserve(task, system_prompt))
 # Hướng dẫn gọn tự viết. Chỉ tải văn bản từ hai repo khi có --github-skills.
 SKILLS = {
     "ponytail": (
@@ -170,6 +184,7 @@ class AdaptionBudget:
     def __init__(self):
         self.lock = Lock()
         self.recent = deque()
+        self.active = {}  # reservations still in flight, even beyond the rolling minute
         self.blocked_until = 0
         self.interval = 60 / self.RPM
         self.allowance = (self.BURST - 1) * self.interval
@@ -181,8 +196,33 @@ class AdaptionBudget:
             # Sau 429, cho gửi lại từng yêu cầu thay vì cả nhóm cùng lúc.
             self.next_slot = max(self.next_slot, self.blocked_until + self.allowance)
 
-    def reserve(self, tokens):
-        # Xếp hàng khi hết ngân sách cục bộ. Trả thời gian chờ nếu API đang chặn.
+    def _prune(self, now):
+        while self.recent and self.recent[0][0] + 60 <= now:
+            self.recent.popleft()
+
+    def _used(self, now):
+        # Recent holds are counted once; older active calls keep their full book
+        # until completion rather than letting a long request escape the window.
+        return sum(n for _, n in self.recent) + sum(
+            n for when, n in self.active.values() if when + 60 <= now)
+
+    def _rate_ready(self, now):
+        # Ignore floating-point noise at the exact burst boundary, not real delay.
+        ready = max(now, self.next_slot - self.allowance)
+        if ready - now <= 1e-6:
+            ready = now
+        if len(self.recent) >= self.RPM:
+            ready = max(ready, self.recent[0][0] + 60)
+        return ready
+
+    def _book(self, now, tokens, hold_id):
+        self.next_slot = max(now, self.next_slot) + self.interval
+        self.recent.append((now, tokens))
+        if hold_id is not None:
+            self.active[hold_id] = (now, tokens)
+
+    def reserve(self, tokens, hold_id=None):
+        # Existing swarm calls may wait locally; Single uses immediate reservation.
         if tokens > self.TPM:
             raise ValueError("Yêu cầu vượt ngân sách token mỗi phút.")
         deadline = time.monotonic() + 61
@@ -191,20 +231,79 @@ class AdaptionBudget:
                 now = time.monotonic()
                 if self.blocked_until > now:
                     return math.ceil(self.blocked_until - now)
-                while self.recent and self.recent[0][0] + 60 <= now:
-                    self.recent.popleft()
-                # Cho gửi sớm tối đa BURST việc khi rảnh. Cửa sổ trượt bên dưới
-                # vẫn chặn cả RPM và TPM, kể cả khi nhiều lệnh MCP đến cùng lúc.
-                ready = self.next_slot - self.allowance
-                if len(self.recent) >= self.RPM or sum(n for _, n in self.recent) + tokens > self.TPM:
-                    ready = max(ready, self.recent[0][0] + 60)
+                self._prune(now)
+                ready = self._rate_ready(now)
+                if self._used(now) + tokens > self.TPM:
+                    old_active = any(when + 60 <= now for when, _ in self.active.values())
+                    ready = max(ready, now + 1 if old_active or not self.recent
+                                else self.recent[0][0] + 60)
                 elif ready <= now:
-                    self.next_slot = max(now, self.next_slot) + self.interval
-                    self.recent.append((now, tokens))
+                    self._book(now, tokens, hold_id)
                     return 0
-                if ready > deadline:
+                if now >= deadline or ready > deadline:
                     return max(1, math.ceil(ready - now))
             time.sleep(max(0, ready - now))
+
+    def reserve_single(self, input_reserve, requested, hold_id):
+        """Atomically select/book Auto or manual output from current local budget.
+
+        No waiting: an exhausted TPM/RPM/429 window rejects before any call.
+        The provider's external organizational usage is not observable here.
+        """
+        with self.lock:
+            now = time.monotonic()
+            self._prune(now)
+            absolute = min(SINGLE_CONTEXT_LIMIT, self.TPM)
+            remaining = max(0, min(SINGLE_CONTEXT_LIMIT, self.TPM - self._used(now)))
+            available = max(0, remaining - input_reserve)
+            fields = {"context_limit_tokens": SINGLE_CONTEXT_LIMIT,
+                      "effective_limit_tokens": remaining,
+                      "estimated_input_tokens_reserved": input_reserve,
+                      "max_output_tokens_available": available}
+            target = available if requested is None else requested
+            minimum = 1 if requested is None else requested
+            if input_reserve + minimum > absolute:
+                return {"error": "Requested output exceeds available Single context or local token budget.",
+                        **fields}
+            if self.blocked_until > now:
+                return {"error": "Selected key is blocked by the Adaption rate limit.",
+                        "retry_after_s": math.ceil(self.blocked_until - now), **fields}
+            if available < minimum:
+                # Retry hint only: active jobs may hold their reservation longer.
+                # No automatic retry or queued provider request is created.
+                wait = max(1, math.ceil(self.recent[0][0] + 60 - now)) if self.recent else 60
+                return {"error": "Requested output exceeds remaining local token budget; no request sent.",
+                        "retry_after_s": wait, **fields}
+            ready = self._rate_ready(now)
+            if ready > now:
+                return {"error": "Local request budget unavailable; no request sent.",
+                        "retry_after_s": max(1, math.ceil(ready - now)), **fields}
+            if hold_id in self.active:
+                return {"error": "Single reservation conflict; no request sent."}
+            self._book(now, input_reserve + target, hold_id)
+            return {"max_output_tokens": target}
+
+    def confirm(self, hold_id, tokens):
+        """Check a submitted Single hold immediately before the one HTTP call."""
+        with self.lock:
+            now = time.monotonic()
+            if hold_id not in self.active or self.active[hold_id][1] != tokens:
+                return {"error": "Single reservation missing or mismatched; no request sent."}
+            if self.blocked_until > now:
+                return {"error": "Selected key is blocked by the Adaption rate limit.",
+                        "retry_after_s": math.ceil(self.blocked_until - now)}
+            return None
+
+    def release(self, hold_id):
+        with self.lock:
+            entry = self.active.pop(hold_id, None)
+            if entry is not None:
+                now = time.monotonic()
+                self._prune(now)
+                # Long completions may consume tokens near their end. Retain
+                # the booked maximum for one additional window, conservatively.
+                if entry[0] + 60 <= now:
+                    self.recent.append((now, entry[1]))
 
 
 def adaption_credit(key_name):
@@ -244,26 +343,45 @@ def request_worker(task, model, opt, key_name, budget, timeout=120):
     messages.append({"role": "user", "content": task})
     body = dict(model=model, messages=messages, stream=False)
     headers = {"Content-Type": "application/json; charset=utf-8"}
-    if key_name:
-        if opt.adaption:
-            # Dự trù theo byte UTF-8, giới hạn đầu ra và phần định dạng tin nhắn.
-            wait = budget.reserve(len(task.encode()) + len(opt.prompt.encode()) + opt.tokens + 128)
-            if wait:
-                return {"error": "Đang chờ hạn mức Adaption. Chưa gửi việc.", "retry_after_s": wait}
-            host, path = "api.prod.adaptionlabs.ai", "/api/v1/chat/completions"
-            body["max_completion_tokens"] = opt.tokens
-        else:
-            host, path = "vaaya.ai", "/api/llm/v1/chat/completions"
-            body["max_tokens"] = opt.tokens
-        headers["Authorization"] = "Bearer " + os.environ[key_name].strip()
-        conn = http.client.HTTPSConnection(host, timeout=timeout)
-    else:
-        host, path = "127.0.0.1:11434", "/api/chat"
-        conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=timeout)
-        body["options"] = {"num_ctx": opt.context, "num_predict": opt.tokens}
-        if model.startswith("qwen"):
-            body["think"] = False
+    conn = None
+    hold_id = None
+    host = "Adaption" if opt.adaption else "provider"
     try:
+        if key_name:
+            if opt.adaption:
+                if getattr(opt, "single_mode", False):
+                    reserved_input = single_input_reserve(task, opt.prompt)
+                    if not 1 <= opt.tokens <= single_output_available(task, opt.prompt, budget.TPM):
+                        return {"error": "Single context or token budget exceeded; request not sent."}
+                    hold_id = getattr(opt, "single_reservation_id", None)
+                    if hold_id is None:
+                        hold_id = object()
+                        booked = budget.reserve_single(reserved_input, opt.tokens, hold_id)
+                        if booked.get("error"):
+                            return booked
+                    else:
+                        denied = budget.confirm(hold_id, reserved_input + opt.tokens)
+                        if denied:
+                            return denied
+                else:
+                    reserved_input = len(task.encode()) + len(opt.prompt.encode()) + 128
+                    hold_id = object()
+                    wait = budget.reserve(reserved_input + opt.tokens, hold_id=hold_id)
+                    if wait:
+                        return {"error": "Đang chờ hạn mức Adaption. Chưa gửi việc.", "retry_after_s": wait}
+                host, path = "api.prod.adaptionlabs.ai", "/api/v1/chat/completions"
+                body["max_completion_tokens"] = opt.tokens
+            else:
+                host, path = "vaaya.ai", "/api/llm/v1/chat/completions"
+                body["max_tokens"] = opt.tokens
+            headers["Authorization"] = "Bearer " + os.environ[key_name].strip()
+            conn = http.client.HTTPSConnection(host, timeout=timeout)
+        else:
+            host, path = "127.0.0.1:11434", "/api/chat"
+            conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=timeout)
+            body["options"] = {"num_ctx": opt.context, "num_predict": opt.tokens}
+            if model.startswith("qwen"):
+                body["think"] = False
         conn.request("POST", path, json.dumps(body, ensure_ascii=False).encode(), headers)
         response = conn.getresponse()
         status = response.status
@@ -276,7 +394,13 @@ def request_worker(task, model, opt, key_name, budget, timeout=120):
             return {"error": "HTTP 429. Không tự thử lại.", "retry_after_s": delay}
         if status != 200:
             return {"error": f"HTTP {status} từ {host}. Kiểm tra dịch vụ, quyền và model."}
-        data = json.loads(response.read(1_000_000))
+        if getattr(opt, "single_mode", False):
+            raw = response.read(SINGLE_RESPONSE_LIMIT + 1)
+            if len(raw) > SINGLE_RESPONSE_LIMIT:
+                return {"error": "Single response exceeds the local 4 MiB safety limit."}
+            data = json.loads(raw)
+        else:
+            data = json.loads(response.read(1_000_000))
         if key_name:
             choice = data["choices"][0]
             content, end = choice["message"]["content"], choice.get("finish_reason")
@@ -299,7 +423,10 @@ def request_worker(task, model, opt, key_name, budget, timeout=120):
     except (ValueError, AttributeError, TypeError, KeyError, IndexError):
         return {"error": "Phản hồi API không đúng định dạng."}
     finally:
-        conn.close()
+        if hold_id is not None and budget is not None:
+            budget.release(hold_id)
+        if conn is not None:
+            conn.close()
 
 
 def resolve_task(t, opt, i):
